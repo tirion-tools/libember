@@ -1,0 +1,16 @@
+[package]
+name = "ember-ffi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93.1"
+license = "MIT"
+publish = false
+description = "C ABI bindings for libember (cdylib/staticlib for C++20, Swift, and Kotlin consumers)"
+
+[lib]
+name = "ember_ffi"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+ember = { path = ".." }
+serde_json = { version = "1.0", default-features = false, features = ["std"] }

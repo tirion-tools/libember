@@ -19,7 +19,7 @@
 //!   CSPRNG nonce per publish, and AAD binding `(mailbox_id, device_id, schema)`.
 //! - Monotonic sequence number (`seq`) checked by helpers against replay/rollback attacks.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -28,8 +28,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use url::Url;
+use zeroize::Zeroizing;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -42,6 +43,7 @@ pub const LEGACY_HEARTH_SCHEMA_VERSION: u32 = 1;
 pub const MAX_BEACON_CIPHERTEXT_BYTES: usize = 16 * 1024;
 pub const MAX_ALERTS: usize = 8;
 pub const DEFAULT_OFFLINE_AFTER_HOURS: u64 = 24;
+pub const MAX_FUTURE_SKEW_SECS: u64 = 300;
 
 /// Which Tirion application published a status ember.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -302,9 +304,32 @@ pub fn transport_label(t: &EmberTransport) -> String {
     }
 }
 
+fn looks_like_bare_domain_with_path(tok: &str) -> bool {
+    let Some((host, rest)) = tok.split_once('/') else {
+        return false;
+    };
+    if host.is_empty() || rest.is_empty() || !host.contains('.') {
+        return false;
+    }
+    let host_no_port = host.split(':').next().unwrap_or(host);
+    let mut parts = host_no_port.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let Some(last) = parts.next_back() else {
+        return false;
+    };
+    !first.is_empty()
+        && last.len() >= 2
+        && last.bytes().all(|b| b.is_ascii_alphabetic())
+        && host_no_port
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
 /// Structurally sanitize any alert title or headline before it can leave a device.
-/// Strips URLs, file paths, email addresses, raw IPv4/IPv6 addresses, and control chars;
-/// caps at 120 Unicode scalar values.
+/// Strips URLs, schemes, bare domain/paths, file paths, email addresses, raw IPv4/IPv6
+/// addresses (including ip:port), and control chars; caps at 120 Unicode scalar values.
 pub fn sanitize_title(raw: &str) -> String {
     let mut cleaned_tokens = Vec::new();
     for tok in raw.split_whitespace() {
@@ -315,10 +340,17 @@ pub fn sanitize_title(raw: &str) -> String {
                 '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '"' | '\''
             )
         });
+        let trimmed_low = trimmed.to_ascii_lowercase();
         if low.contains("http://")
             || low.contains("https://")
             || low.contains("file://")
+            || low.contains("ftp://")
+            || low.contains("ssh://")
+            || low.contains("smb://")
             || low.contains("mailto:")
+            || trimmed_low.starts_with("tel:")
+            || trimmed_low.starts_with("data:")
+            || trimmed_low.starts_with("javascript:")
             || trimmed.starts_with('/')
             || trimmed.starts_with("~/")
             || (trimmed.len() >= 3
@@ -328,6 +360,8 @@ pub fn sanitize_title(raw: &str) -> String {
             || (trimmed.contains('@') && trimmed.contains('.'))
             || trimmed.parse::<Ipv4Addr>().is_ok()
             || trimmed.parse::<Ipv6Addr>().is_ok()
+            || trimmed.parse::<SocketAddr>().is_ok()
+            || looks_like_bare_domain_with_path(trimmed)
         {
             continue;
         }
@@ -476,19 +510,21 @@ pub fn watched_member_from_pairing(
     }
 }
 
-fn decode_circle_key(b64: &str) -> Result<[u8; 32], String> {
+fn decode_circle_key(b64: &str) -> Result<Zeroizing<[u8; 32]>, String> {
     let raw = B64URL
         .decode(b64.trim())
         .map_err(|e| format!("invalid circle key base64: {e}"))?;
-    raw.try_into()
-        .map_err(|_| "circle key must be exactly 32 bytes".to_string())
+    let arr: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| "circle key must be exactly 32 bytes".to_string())?;
+    Ok(Zeroizing::new(arr))
 }
 
-fn hmac_sha256(key: &[u8; 32], prefix: &[u8], device_id: &str) -> [u8; 32] {
+fn hmac_sha256(key: &[u8; 32], prefix: &[u8], device_id: &str) -> Zeroizing<[u8; 32]> {
     let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
     mac.update(prefix);
     mac.update(device_id.as_bytes());
-    mac.finalize().into_bytes().into()
+    Zeroizing::new(mac.finalize().into_bytes().into())
 }
 
 /// Derive the anonymous 32-hex relay mailbox identifier for `(circle_key, device_id)`.
@@ -507,6 +543,25 @@ pub fn derive_mailbox_id(
     Ok(hex::encode(&tag[..16]))
 }
 
+/// Derive the read-only doorbell push auth token (`X-Push-Token`) from `(circle_key, device_id)`.
+/// Both the sharing device and paired helpers (who hold `circle_key`) can derive this token,
+/// while unauthenticated third parties cannot register or evict push subscriptions on the relay.
+pub fn derive_push_token(circle_key_b64: &str, device_id: &str) -> Result<String, String> {
+    let ck = decode_circle_key(circle_key_b64)?;
+    let tag = hmac_sha256(&ck, b"ember-push-v1:", device_id);
+    Ok(B64URL.encode(*tag))
+}
+
+/// Derive the 64-hex SHA-256 hash (`X-Push-Hash`) of the doorbell push token, sent by the
+/// sharing device on `PUT /v1/box/<mailbox_id>` so `ember-relay` can authenticate helper
+/// `POST/DELETE /v1/push/<mailbox_id>` calls without ever seeing `circle_key`.
+pub fn derive_push_token_hash(circle_key_b64: &str, device_id: &str) -> Result<String, String> {
+    let tok = Zeroizing::new(derive_push_token(circle_key_b64, device_id)?);
+    let mut hasher = Sha256::new();
+    hasher.update(tok.as_bytes());
+    Ok(hex::encode(hasher.finalize()))
+}
+
 fn derive_aead_cipher(circle_key: &[u8; 32], device_id: &str, legacy_hearth_v1: bool) -> Aes256Gcm {
     let prefix: &[u8] = if legacy_hearth_v1 {
         b"hearth-family-aead-v1:"
@@ -514,7 +569,7 @@ fn derive_aead_cipher(circle_key: &[u8; 32], device_id: &str, legacy_hearth_v1: 
         b"ember-aead-v1:"
     };
     let derived = hmac_sha256(circle_key, prefix, device_id);
-    let key = Key::<Aes256Gcm>::from_slice(&derived);
+    let key = Key::<Aes256Gcm>::from_slice(&*derived);
     Aes256Gcm::new(key)
 }
 
@@ -632,25 +687,52 @@ pub fn evaluate_member(
     now_secs: u64,
 ) -> MemberView {
     match fetched {
-        Ok(None) => MemberView {
-            app: member.app,
-            device_id: member.device_id.clone(),
-            device_name: member.device_name.clone(),
-            status_color: StatusColor::Yellow,
-            status_label: "Waiting".to_string(),
-            headline: "Waiting for first encrypted check-in from this device".to_string(),
-            cold: true,
-            last_seen_unix_secs: None,
-            age_label: "Not yet checked in".to_string(),
-            os_family: None,
-            app_version: None,
-            protection_active: false,
-            guardian_locked: false,
-            urgent_count: 0,
-            warning_count: 0,
-            alerts: Vec::new(),
-            error: None,
-        },
+        Ok(None) => {
+            if member.last_seen_seq > 0 {
+                MemberView {
+                    app: member.app,
+                    device_id: member.device_id.clone(),
+                    device_name: member.device_name.clone(),
+                    status_color: StatusColor::Yellow,
+                    status_label: "Gone cold".to_string(),
+                    headline: format!(
+                        "No recent check-in (relay slot empty or expired). Check if {} stopped or sharing was turned off.",
+                        member.app.label()
+                    ),
+                    cold: true,
+                    last_seen_unix_secs: None,
+                    age_label: "Expired / missing".to_string(),
+                    os_family: None,
+                    app_version: None,
+                    protection_active: false,
+                    guardian_locked: false,
+                    urgent_count: 0,
+                    warning_count: 0,
+                    alerts: Vec::new(),
+                    error: None,
+                }
+            } else {
+                MemberView {
+                    app: member.app,
+                    device_id: member.device_id.clone(),
+                    device_name: member.device_name.clone(),
+                    status_color: StatusColor::Yellow,
+                    status_label: "Waiting".to_string(),
+                    headline: "Waiting for first encrypted check-in from this device".to_string(),
+                    cold: true,
+                    last_seen_unix_secs: None,
+                    age_label: "Not yet checked in".to_string(),
+                    os_family: None,
+                    app_version: None,
+                    protection_active: false,
+                    guardian_locked: false,
+                    urgent_count: 0,
+                    warning_count: 0,
+                    alerts: Vec::new(),
+                    error: None,
+                }
+            }
+        }
         Err(err) => MemberView {
             app: member.app,
             device_id: member.device_id.clone(),
@@ -697,6 +779,27 @@ pub fn evaluate_member(
                 error: Some(e),
             },
             Ok(beacon) => {
+                if beacon.published_unix_secs > now_secs.saturating_add(MAX_FUTURE_SKEW_SECS) {
+                    return MemberView {
+                        app: member.app,
+                        device_id: member.device_id.clone(),
+                        device_name: member.device_name.clone(),
+                        status_color: StatusColor::Red,
+                        status_label: "Tamper warning".to_string(),
+                        headline: "Status check failed timestamp verification".to_string(),
+                        cold: true,
+                        last_seen_unix_secs: None,
+                        age_label: "Clock mismatch".to_string(),
+                        os_family: None,
+                        app_version: None,
+                        protection_active: false,
+                        guardian_locked: false,
+                        urgent_count: 0,
+                        warning_count: 0,
+                        alerts: Vec::new(),
+                        error: Some("beacon timestamp is too far in the future".to_string()),
+                    };
+                }
                 if beacon.seq > member.last_seen_seq {
                     member.last_seen_seq = beacon.seq;
                 }
@@ -780,14 +883,78 @@ mod tests {
 
     #[test]
     fn sanitize_title_strips_urls_paths_ips_and_emails() {
-        let raw = "Blocked stealer from https://evil.example/steal touching /home/mom/.ssh/id_rsa and C:\\Users\\Mom\\doc.txt and 192.168.1.50 for mom@example.com";
+        let raw = "Blocked stealer from https://evil.example/steal and evil-bank.com/verify touching /home/mom/.ssh/id_rsa and C:\\Users\\Mom\\doc.txt and 192.168.1.50 and 10.0.0.5:8080 and tel:+15551234567 for mom@example.com";
         let clean = sanitize_title(raw);
         assert!(!clean.contains("https://"));
+        assert!(!clean.contains("evil-bank.com"));
         assert!(!clean.contains("/home/mom"));
         assert!(!clean.contains("C:\\Users"));
         assert!(!clean.contains("192.168.1.50"));
+        assert!(!clean.contains("10.0.0.5:8080"));
+        assert!(!clean.contains("5551234567"));
         assert!(!clean.contains("mom@example.com"));
         assert!(clean.contains("Blocked stealer"));
+    }
+
+    #[test]
+    fn future_timestamp_rejected_and_404_after_checkin_goes_cold_and_push_token() {
+        let share = generate_share_credentials(
+            EmberApp::Graphein,
+            "Mom's Laptop",
+            "Sarah",
+            EmberTransport::default(),
+        )
+        .unwrap();
+        let tok = derive_push_token(&share.circle_key_b64, &share.device_id).unwrap();
+        let hash = derive_push_token_hash(&share.circle_key_b64, &share.device_id).unwrap();
+        assert_eq!(hash.len(), 64);
+        assert_ne!(tok, share.write_token_b64);
+
+        let code = encode_pairing_code(&share).unwrap();
+        let mut member = watched_member_from_pairing(decode_pairing_code(&code).unwrap(), 24);
+
+        // Before first check-in: 404 -> "Waiting"
+        let v0 = evaluate_member(&mut member, Ok(None), 1_800_000_000);
+        assert_eq!(v0.status_label, "Waiting");
+
+        // Future-dated beacon (+1 year) must be rejected so "Gone cold" cannot be bypassed
+        let future_beacon = StatusBeacon {
+            schema_version: SCHEMA_VERSION,
+            app: EmberApp::Graphein,
+            app_version: "0.6.2".to_string(),
+            device_id: share.device_id.clone(),
+            device_name: share.device_name.clone(),
+            os_family: "linux".to_string(),
+            seq: 1,
+            published_unix_secs: 1_800_000_000 + 365 * 86_400,
+            overall_color: StatusColor::Green,
+            overall_headline: "All quiet".to_string(),
+            protection_active: true,
+            tamper_lock_active: false,
+            guardian_locked: false,
+            urgent_count: 0,
+            warning_count: 0,
+            alerts: Vec::new(),
+        };
+        let fenv = encrypt_beacon(&future_beacon, &share.circle_key_b64, false).unwrap();
+        let v_future = evaluate_member(&mut member, Ok(Some(&fenv)), 1_800_000_000);
+        assert_eq!(v_future.status_color, StatusColor::Red);
+        assert_eq!(v_future.status_label, "Tamper warning");
+        assert_eq!(member.last_seen_seq, 0);
+
+        // Valid beacon advances last_seen_seq -> subsequent 404 reports "Gone cold"
+        let ok_beacon = StatusBeacon {
+            published_unix_secs: 1_800_000_000,
+            ..future_beacon
+        };
+        let oenv = encrypt_beacon(&ok_beacon, &share.circle_key_b64, false).unwrap();
+        let v_ok = evaluate_member(&mut member, Ok(Some(&oenv)), 1_800_000_010);
+        assert_eq!(v_ok.status_label, "Protected");
+        assert_eq!(member.last_seen_seq, 1);
+
+        let v_404 = evaluate_member(&mut member, Ok(None), 1_800_000_100);
+        assert_eq!(v_404.status_label, "Gone cold");
+        assert!(v_404.cold);
     }
 
     #[test]

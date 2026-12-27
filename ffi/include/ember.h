@@ -29,6 +29,10 @@ char* ember_decode_pairing_code_json(const char* code, char** out_error);
 char* ember_derive_mailbox_id(const char* circle_key_b64, const char* device_id, bool legacy_hearth_v1,
                               char** out_error);
 
+char* ember_derive_push_token(const char* circle_key_b64, const char* device_id, char** out_error);
+
+char* ember_derive_push_token_hash(const char* circle_key_b64, const char* device_id, char** out_error);
+
 char* ember_relay_box_url(const char* relay_url, const char* mailbox_id, char** out_error);
 
 char* ember_encrypt_beacon_json(const char* beacon_json, const char* circle_key_b64, bool legacy_hearth_v1,

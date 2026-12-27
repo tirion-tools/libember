@@ -10,8 +10,9 @@ use std::ptr;
 
 use ember::{
     DEFAULT_RELAY_URL, EmberApp, EmberTransport, EncryptedEnvelope, ShareConfig, StatusBeacon,
-    WatchedMember, decode_pairing_code, derive_mailbox_id, encode_pairing_code, encrypt_beacon,
-    evaluate_member, generate_share_credentials, relay_box_url, sanitize_title, validate_relay_url,
+    WatchedMember, decode_pairing_code, derive_mailbox_id, derive_push_token,
+    derive_push_token_hash, encode_pairing_code, encrypt_beacon, evaluate_member,
+    generate_share_credentials, relay_box_url, sanitize_title, validate_relay_url,
 };
 
 const DEFAULT_RELAY_CSTR: &[u8] = b"https://ember.tirion.tools\0";
@@ -208,6 +209,44 @@ pub extern "C" fn ember_derive_mailbox_id(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn ember_derive_push_token(
+    circle_key_b64: *const c_char,
+    device_id: *const c_char,
+    out_error: *mut *mut c_char,
+) -> *mut c_char {
+    let (Some(ck), Some(did)) = (cstr_to_str(circle_key_b64), cstr_to_str(device_id)) else {
+        write_out(out_error, "null or invalid UTF-8 argument".to_string());
+        return ptr::null_mut();
+    };
+    match derive_push_token(ck, did) {
+        Ok(tok) => to_c_string(tok),
+        Err(e) => {
+            write_out(out_error, e);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_derive_push_token_hash(
+    circle_key_b64: *const c_char,
+    device_id: *const c_char,
+    out_error: *mut *mut c_char,
+) -> *mut c_char {
+    let (Some(ck), Some(did)) = (cstr_to_str(circle_key_b64), cstr_to_str(device_id)) else {
+        write_out(out_error, "null or invalid UTF-8 argument".to_string());
+        return ptr::null_mut();
+    };
+    match derive_push_token_hash(ck, did) {
+        Ok(h) => to_c_string(h),
+        Err(e) => {
+            write_out(out_error, e);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn ember_relay_box_url(
     relay_url: *const c_char,
     mailbox_id: *const c_char,
@@ -353,6 +392,20 @@ mod tests {
         let dec_ptr = ember_decode_pairing_code_json(code_ptr, &mut err);
         assert!(!dec_ptr.is_null());
 
+        let dec_json: serde_json::Value =
+            serde_json::from_str(unsafe { CStr::from_ptr(dec_ptr) }.to_str().unwrap()).unwrap();
+        let ck = CString::new(dec_json["circle_key_b64"].as_str().unwrap()).unwrap();
+        let did = CString::new(dec_json["device_id"].as_str().unwrap()).unwrap();
+        let pt_ptr = ember_derive_push_token(ck.as_ptr(), did.as_ptr(), &mut err);
+        let ph_ptr = ember_derive_push_token_hash(ck.as_ptr(), did.as_ptr(), &mut err);
+        assert!(!pt_ptr.is_null() && !ph_ptr.is_null());
+        assert_eq!(
+            unsafe { CStr::from_ptr(ph_ptr) }.to_str().unwrap().len(),
+            64
+        );
+
+        ember_string_free(ph_ptr);
+        ember_string_free(pt_ptr);
         ember_string_free(dec_ptr);
         ember_string_free(code_ptr);
         ember_string_free(share_ptr);
